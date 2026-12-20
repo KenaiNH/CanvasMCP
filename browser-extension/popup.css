@@ -1,0 +1,7 @@
+:root { color-scheme: light dark; }
+body { font: 14px/1.45 system-ui, sans-serif; margin: 16px; min-width: 290px; }
+h1 { font-size: 18px; margin: 0; }
+p { overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 7px; }
+button { font: inherit; padding: 5px 9px; }
+#status { min-height: 2.9em; }

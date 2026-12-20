@@ -105,6 +105,10 @@ By default the planner returns up to three examples. Use `max_scenarios` or `--m
 
 ## Grading and data boundaries
 
+Milestone 3 adds a separate, local CLI path for an authorized Canvas test course. See the [Windows live proof](docs/live-canvas.md) for token entry, profile setup, supported endpoints, and the Canvas What-If comparison. Claude Desktop and the shareable MCP demo continue to use synthetic data.
+
+For an approved browser-based workflow, [CanvasMCP Local Refresh](docs/browser-refresh.md) can cache your own visible Grades page automatically when you visit a selected course in Edge or Chrome.
+
 - Total-points grading divides earned points by all included possible points. Weighted groups apply each confirmed group weight to that group's points percentage. Positive-weight groups require included points and all group weights must total 100%.
 - The engine uses exact rational arithmetic for comparisons. Hypothetical scores use the requested increment from zero, one point by default. Explicitly recorded rounding can apply half-up rounding to the course percentage. A posted zero contributes zero points. An unknown posted score requires confirmation or an explicit hypothetical score. Excused and excluded assignments are omitted from the calculation. Submitted work awaiting a grade can affect a scenario while staying out of the action order.
 - The supported rules require complete assignment and grading coverage. Drop rules, extra credit, weighted grading periods, and unverified penalties require a different or confirmed model. The fixture declares such limitations through `unsupported_rules` or incomplete coverage. A user-supplied cutoff is available for a letter absent from the recorded policy. The output labels that cutoff and every supplied score as hypothetical.

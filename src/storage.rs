@@ -14,13 +14,15 @@ use crate::model::{
 
 const FIXTURE_SCHEMA: i64 = 1;
 const LIVE_SCHEMA: i64 = 2;
+const BROWSER_SCHEMA: i64 = 3;
+const TOTAL_SCHEMA: i64 = 4;
 
 pub fn read_only(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("could not open the snapshot database; import a snapshot first")?;
     db.busy_timeout(Duration::from_secs(5))?;
     ensure!(
-        matches!(schema_version(&db)?, FIXTURE_SCHEMA | LIVE_SCHEMA),
+        matches!(schema_version(&db)?, FIXTURE_SCHEMA | LIVE_SCHEMA | BROWSER_SCHEMA | TOTAL_SCHEMA),
         "unsupported snapshot database schema"
     );
     Ok(db)
@@ -34,19 +36,28 @@ pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
     let version = schema_version(&tx)?;
     let scope = Scope { instance_id: &fixture.instance_id, student_id: &fixture.student_id };
     let live = !scope.is_fixture();
+    let display_dates = fixture.courses.iter().any(|course| course.coverage.sources.contains_key("browser_grades"));
     match version {
         0 => {
             tx.execute_batch(include_str!("../migrations/001_init.sql"))?;
             tx.pragma_update(None, "user_version", FIXTURE_SCHEMA)?;
         }
-        FIXTURE_SCHEMA | LIVE_SCHEMA => {}
+        FIXTURE_SCHEMA | LIVE_SCHEMA | BROWSER_SCHEMA | TOTAL_SCHEMA => {}
         _ => bail!("unsupported database schema version"),
     }
     ensure_scope(&tx, &scope)?;
-    ensure!(version != LIVE_SCHEMA || live, "use a separate database for the fixture demo");
-    if live && version != LIVE_SCHEMA {
+    ensure!(version < LIVE_SCHEMA || live, "use a separate database for the fixture demo");
+    if live && version < LIVE_SCHEMA {
         tx.execute_batch(include_str!("../migrations/002_source_coverage.sql"))?;
         tx.pragma_update(None, "user_version", LIVE_SCHEMA)?;
+    }
+    if display_dates && version < BROWSER_SCHEMA {
+        tx.execute_batch(include_str!("../migrations/003_display_due.sql"))?;
+        tx.pragma_update(None, "user_version", BROWSER_SCHEMA)?;
+    }
+    if display_dates && version < TOTAL_SCHEMA {
+        tx.execute_batch(include_str!("../migrations/004_canvas_total.sql"))?;
+        tx.pragma_update(None, "user_version", TOTAL_SCHEMA)?;
     }
 
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(fixture)?));
@@ -81,6 +92,10 @@ pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
             tx.execute("UPDATE coverage SET sources = ?3 WHERE snapshot_id = ?1 AND course_id = ?2",
                 params![snap, id, serde_json::to_string(&course.coverage.sources)?])?;
         }
+        if let Some(total) = &course.coverage.canvas_total {
+            tx.execute("UPDATE coverage SET canvas_total = ?3 WHERE snapshot_id = ?1 AND course_id = ?2",
+                params![snap, id, serde_json::to_string(total)?])?;
+        }
         tx.execute(
             "INSERT INTO grading_policies VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![snap, id, enum_code(course.policy.model)?, course.policy.rounding_places,
@@ -96,11 +111,16 @@ pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
         }
         for item in &course.assignments {
             tx.execute(
-                "INSERT INTO assignments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO assignments (snapshot_id, course_id, id, group_id, title, points_possible,
+                   effective_due_at, availability, counts_toward_grade) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![snap, id, item.id, item.group_id, item.title, decimal_text(item.points_possible),
                     item.effective_due_at.map(|due| due.to_rfc3339()), enum_code(item.availability)?,
                     item.counts_toward_grade],
             )?;
+            if let Some(text) = &item.display_due_text {
+                tx.execute("UPDATE assignments SET display_due_text = ?4
+                    WHERE snapshot_id = ?1 AND course_id = ?2 AND id = ?3", params![snap, id, item.id, text])?;
+            }
             tx.execute("INSERT INTO submissions VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![snap, id, item.id, enum_code(item.submission.state)?,
                     decimal_text(item.submission.posted_score)])?;
@@ -144,6 +164,7 @@ pub fn load_course(
             rubric_accessible: row.get(2)?,
             note: row.get(3)?,
             sources: BTreeMap::new(),
+            canvas_total: None,
         }),
     )?;
     if !scope.is_fixture() {
@@ -153,6 +174,25 @@ pub fn load_course(
         )?;
         coverage.sources = serde_json::from_str(&sources)?;
     }
+    if schema_version(db)? >= TOTAL_SCHEMA {
+        let data: Option<String> = db.query_row(
+            "SELECT canvas_total FROM coverage WHERE snapshot_id = ?1 AND course_id = ?2",
+            key, |row| row.get(0),
+        )?;
+        coverage.canvas_total = data.as_deref().map(serde_json::from_str).transpose()?;
+    }
+    let last_complete = if !scope.is_fixture() && (!coverage.assignments_complete || !coverage.grading_complete) {
+        db.query_row(
+            "SELECT s.id, s.captured_ms FROM snapshots s JOIN coverage v ON v.snapshot_id = s.id
+             WHERE s.instance_id = ?1 AND s.student_id = ?2 AND v.course_id = ?3
+               AND s.captured_ms < ?4 AND v.assignments_complete AND v.grading_complete
+             ORDER BY s.captured_ms DESC LIMIT 1",
+            params![scope.instance_id, scope.student_id, course_id, snapshot.captured_at.timestamp_millis()],
+            |row| read_snapshot(row, scope),
+        ).optional()?
+    } else {
+        None
+    };
     let letter_cutoffs = db.prepare(
         "SELECT letter, percentage FROM letter_cutoffs WHERE snapshot_id = ?1 AND course_id = ?2",
     )?.query_map(key, |row| Ok((row.get(0)?, parse_text(row, 1)?)))?
@@ -219,11 +259,13 @@ pub fn load_course(
         policy,
         groups,
         assignments: observations.into_values().collect(),
+        last_complete,
     }))
 }
 
 fn load_assignments(db: &Connection, course_id: &str, snap_id: &str) -> Result<Vec<Assignment>> {
     let key = params![snap_id, course_id];
+    let display_due = if schema_version(db)? >= BROWSER_SCHEMA { "a.display_due_text" } else { "NULL" };
     let mut claims: BTreeMap<String, Vec<DueDateClaim>> = BTreeMap::new();
     let mut statement = db.prepare(
         "SELECT assignment_id, kind, due_at, source_label, excerpt FROM due_date_claims
@@ -239,11 +281,11 @@ fn load_assignments(db: &Connection, course_id: &str, snap_id: &str) -> Result<V
         claims.entry(id).or_default().push(claim);
     }
     let assignments = db.prepare(
-        "SELECT a.id, a.group_id, a.title, a.points_possible, a.effective_due_at, a.availability,
-                a.counts_toward_grade, s.state, s.posted_score
+        &format!("SELECT a.id, a.group_id, a.title, a.points_possible, a.effective_due_at, a.availability,
+                a.counts_toward_grade, s.state, s.posted_score, {display_due}
          FROM assignments a JOIN submissions s
            ON s.snapshot_id = a.snapshot_id AND s.course_id = a.course_id AND s.assignment_id = a.id
-         WHERE a.snapshot_id = ?1 AND a.course_id = ?2 ORDER BY a.id",
+         WHERE a.snapshot_id = ?1 AND a.course_id = ?2 ORDER BY a.id"),
     )?.query_map(key, |row| {
         let id = row.get(0)?;
         Ok(Assignment {
@@ -253,6 +295,7 @@ fn load_assignments(db: &Connection, course_id: &str, snap_id: &str) -> Result<V
             title: row.get(2)?,
             points_possible: parse_optional_text(row, 3)?,
             effective_due_at: parse_optional_text(row, 4)?,
+            display_due_text: row.get(9)?,
             availability: decode_enum(row, 5)?,
             counts_toward_grade: row.get(6)?,
             submission: Submission { state: decode_enum(row, 7)?, posted_score: parse_optional_text(row, 8)? },
@@ -310,4 +353,47 @@ where T::Err: Error + Send + Sync + 'static {
 
 fn conversion(column: usize, error: impl Error + Send + Sync + 'static) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SourceCoverage;
+
+    #[test]
+    fn keep_live_and_fixture_profiles_isolated_and_preserve_stale_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let demo_path = temp.path().join("demo.sqlite");
+        let live_path = temp.path().join("canvas.sqlite");
+        let fixture: Fixture = serde_json::from_str(include_str!("../fixtures/snapshot-1.json")).unwrap();
+        assert!(sync(&demo_path, &fixture).unwrap());
+        let mut live: Fixture = serde_json::from_str(include_str!("../fixtures/snapshot-1.json")).unwrap();
+        live.instance_id = "https://canvas.example".into();
+        live.student_id = "42".into();
+        live.snapshot_id = "canvas-first".into();
+        live.courses.retain(|course| course.id == "points-demo");
+        assert!(sync(&demo_path, &live).is_err());
+        assert!(sync(&live_path, &live).unwrap());
+        assert!(sync(&live_path, &fixture).is_err());
+        live.snapshot_id = "canvas-incomplete".into();
+        live.captured_at += chrono::TimeDelta::minutes(5);
+        live.courses[0].assignments.clear();
+        live.courses[0].coverage.assignments_complete = false;
+        live.courses[0].coverage.sources.insert("assignments".into(), SourceCoverage {
+            state: "transient_failure".into(), records: Some(0), user_confirmed: false,
+        });
+        assert!(sync(&live_path, &live).unwrap());
+        let db = read_only(&live_path).unwrap();
+        let scope = Scope { instance_id: &live.instance_id, student_id: &live.student_id };
+        assert!(ensure_scope(&db, &Scope::fixture()).is_err());
+        let course = load_course(&db, &scope, "points-demo", None).unwrap().unwrap();
+        assert!(!course.coverage.assignments_complete);
+        assert_eq!(course.coverage.sources["assignments"].state, "transient_failure");
+        assert_eq!(course.last_complete.as_ref().map(|snapshot| snapshot.id.as_str()), Some("canvas-first"));
+        assert_eq!(course.assignments.len(), 3);
+        assert!(course.assignments.iter().all(|item| item.observed_in.id == "canvas-first"));
+        let old = &course.assignments[0];
+        assert!(old.observed_in.source("points-demo", "assignment", &old.assignment.id, String::new())
+            .url.unwrap().starts_with("https://canvas.example/courses/points-demo/assignments/"));
+    }
 }

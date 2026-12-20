@@ -39,6 +39,24 @@ pub struct Coverage {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_total: Option<CanvasTotal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanvasTotal {
+    pub percent: Decimal,
+    pub letter: Option<String>,
+    pub basis: CanvasTotalBasis,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasTotalBasis {
+    GradedOnly,
+    AllAssignments,
+    Unspecified,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +103,8 @@ pub struct Assignment {
     pub title: String,
     pub points_possible: Option<Decimal>,
     pub effective_due_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_due_text: Option<String>,
     pub availability: Availability,
     pub counts_toward_grade: bool,
     pub submission: Submission,
@@ -156,6 +176,7 @@ pub struct CourseSnapshot {
     pub policy: GradingPolicy,
     pub groups: Vec<Group>,
     pub assignments: Vec<ObservedAssignment>,
+    pub last_complete: Option<Snapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -175,7 +196,7 @@ impl Snapshot {
     pub fn source(&self, course_id: &str, kind: &'static str, key: &str, label: String) -> Source {
         let url = self.canvas_origin.as_deref().and_then(|origin| match kind {
             "assignment" => Some(format!("{origin}/courses/{course_id}/assignments/{key}")),
-            "grading_policy" | "assignment_group" => Some(format!("{origin}/courses/{course_id}/grades")),
+            "grading_policy" | "assignment_group" | "canvas_total" => Some(format!("{origin}/courses/{course_id}/grades")),
             _ => None,
         });
         Source {

@@ -83,8 +83,11 @@ impl Answer {
         summary: String,
         assumptions: Vec<String>,
         sources: Vec<Source>,
-        data: Value,
+        mut data: Value,
     ) -> Self {
+        if let Some(previous) = &course.last_complete {
+            data["last_complete_snapshot"] = json!({"snapshot_id": previous.id, "as_of": previous.captured_at});
+        }
         Self::with_snapshot(Some(&course.snapshot), Some(course.coverage.clone()), status, summary, assumptions, sources, data)
     }
 
@@ -167,9 +170,13 @@ struct WorkItem<'a> {
     assignment_id: &'a str,
     title: &'a str,
     effective_due_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_due_text: Option<&'a str>,
     planning_due_at: Option<String>,
     due_date_claims: Vec<Value>,
     points_possible: Option<rust_decimal::Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posted_score: Option<rust_decimal::Decimal>,
     counts_toward_grade: bool,
     group_id: &'a str,
     state: &'static str,
@@ -228,8 +235,10 @@ fn assignment_view<'a>(
     };
     WorkItem {
         assignment_id: &item.id, title: &item.title, effective_due_at: item.effective_due_at.map(|due| local(due, zone)),
+        display_due_text: item.display_due_text.as_deref(),
         planning_due_at: planning_due.map(|due| local(due, zone)), due_date_claims: claims,
-        points_possible: item.points_possible, counts_toward_grade: item.counts_toward_grade,
+        points_possible: item.points_possible, posted_score: item.submission.posted_score,
+        counts_toward_grade: item.counts_toward_grade,
         group_id: &item.group_id, state, availability: item.availability,
         stale, observed_at: observed_in.captured_at, source_ids, sort_due: planning_due,
     }
@@ -251,7 +260,7 @@ fn remaining(course: &CourseSnapshot, zone: Tz) -> Answer {
     for item in &work {
         summary.push_str(&format!("\n- {} — {}. Effective due: {}. [{}]", item.title,
             if item.stale { "last observed before this snapshot" } else { state_label(item.state) },
-            item.effective_due_at.as_deref().unwrap_or("unknown"), item.source_ids[0]));
+            item.effective_due_at.as_deref().or(item.display_due_text).unwrap_or("unknown"), item.source_ids[0]));
     }
     if !clusters.is_empty() {
         summary.push_str("\nA deadline cluster groups work due within two hours.");
@@ -282,6 +291,8 @@ fn plan(course: &CourseSnapshot, input: &PlanArgs, zone: Tz) -> Answer {
                 let label = match feed.as_str() {
                     "late_policy" => "Student confirmed that automatic late and missing deductions do not apply.",
                     "grading_periods" => "Student confirmed that the entire course uses one grading period.",
+                    "browser_grades" => "Student confirmed that the visible Grades page includes every assignment in the plan.",
+                    "browser_grading_rules" => "Student confirmed that standard grading rules apply to the browser snapshot.",
                     _ => continue,
                 };
                 assumptions.push(label.into());
@@ -355,7 +366,7 @@ fn plan(course: &CourseSnapshot, input: &PlanArgs, zone: Tz) -> Answer {
     summary.push_str(&format!(" Grading policy: {} [{}].", course.policy.source_label, policy_id));
     for item in work.iter().filter(|item| !matches!(item.state, "graded" | "excused")) {
         summary.push_str(&format!("\n- {} — effective due {} [{}].", item.title,
-            item.effective_due_at.as_deref().unwrap_or("unknown"), item.source_ids[0]));
+            item.effective_due_at.as_deref().or(item.display_due_text).unwrap_or("unknown"), item.source_ids[0]));
     }
     append_coverage_note(&mut summary, course);
     Answer::course(course, status, summary, assumptions, sources, json!({
@@ -386,19 +397,24 @@ fn compare(prior: &CourseSnapshot, current: &CourseSnapshot, zone: Tz, scenario:
                     view.title, local(view.observed_at, zone)));
                 changes.push(json!({"kind": "observation_missing", "before": view}));
             }
-            Some(new) if old.assignment.effective_due_at != new.assignment.effective_due_at => {
+            Some(new) if old.assignment.effective_due_at != new.assignment.effective_due_at
+                || (old.assignment.effective_due_at.is_none() && new.assignment.effective_due_at.is_none()
+                    && old.assignment.display_due_text != new.assignment.display_due_text) => {
                 let previous = assignment_view(prior, old, zone, &mut sources);
                 let next = assignment_view(current, new, zone, &mut sources);
-                summary.push_str(&format!("\n- {} effective deadline: {} → {}.", next.title,
-                    previous.effective_due_at.as_deref().unwrap_or("unknown"),
-                    next.effective_due_at.as_deref().unwrap_or("unknown")));
+                let text_only = old.assignment.effective_due_at.is_none() && new.assignment.effective_due_at.is_none();
+                let (kind, label) = if text_only { ("displayed_due_text_changed", "displayed deadline") }
+                    else { ("effective_due_date_changed", "effective deadline") };
+                summary.push_str(&format!("\n- {} {label}: {} → {}.", next.title,
+                    previous.effective_due_at.as_deref().or(previous.display_due_text).unwrap_or("unknown"),
+                    next.effective_due_at.as_deref().or(next.display_due_text).unwrap_or("unknown")));
                 if let Some(claim) = next.due_date_claims.iter().find(|claim| {
                     claim["kind"] == "syllabus" && claim["conflicts_with_effective_due_at"] == true
                 }) {
                     summary.push_str(&format!(" The syllabus still gives a different date [{}].",
                         claim["source_id"].as_str().unwrap_or_default()));
                 }
-                changes.push(json!({"kind": "effective_due_date_changed", "before": previous, "after": next}));
+                changes.push(json!({"kind": kind, "before": previous, "after": next}));
             }
             None => {
                 let known_removal = prior.coverage.assignments_complete && current.coverage.assignments_complete;
@@ -496,6 +512,19 @@ fn append_coverage_note(summary: &mut String, course: &CourseSnapshot) {
     }
     if !course.coverage.rubric_accessible {
         summary.push_str("\nThe rubric is unavailable in this snapshot.");
+    }
+    if course.snapshot.canvas_origin.is_some() {
+        if let Some(previous) = &course.last_complete {
+            summary.push_str(&format!("\nLast complete read {} ({}) is available as a historical snapshot.",
+                previous.id, previous.captured_at.to_rfc3339()));
+        }
+        for (feed, record) in &course.coverage.sources {
+            if record.state != "complete" && feed != "rubrics" {
+                summary.push_str(&format!("\nCanvas {} coverage is {}{}.", feed.replace('_', " "),
+                    record.state.replace('_', " "),
+                    if record.user_confirmed { " with a separately supplied confirmation" } else { "" }));
+            }
+        }
     }
 }
 

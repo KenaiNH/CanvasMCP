@@ -1,3 +1,5 @@
+mod browser_capture;
+mod canvas;
 mod fixture;
 mod grade;
 mod impact;
@@ -30,12 +32,22 @@ struct Cli {
     /// Print structured JSON for query results.
     #[arg(long, global = true)]
     json: bool,
+    /// Local student scope for Canvas sync and CLI queries. Use a separate database.
+    #[arg(long, global = true)]
+    canvas_profile: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Discover the signed-in student ID and active Canvas courses.
+    CanvasCourses {
+        #[arg(long)]
+        origin: String,
+    },
+    /// Read selected courses from Canvas into a separate local database.
+    SyncCanvas,
     /// Import an immutable synthetic snapshot.
     SyncFixture {
         fixture: PathBuf,
@@ -104,6 +116,13 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Some(origin) = std::env::args_os().nth(1).and_then(|argument| argument.into_string().ok())
+        .filter(|argument| argument.starts_with("chrome-extension://")) {
+        return match browser_capture::serve(&origin) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     match run(Cli::parse()).await {
         Ok(success) if success => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -117,6 +136,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<bool> {
     let request = match cli.command {
         Command::SyncFixture { fixture } => {
+            ensure!(cli.canvas_profile.is_none(), "fixture imports use a separate demo database");
             let fixture = FixtureConnector { path: &fixture }.fetch()?;
             let created = storage::sync(&cli.db, &fixture)?;
             if cli.json {
@@ -129,7 +149,20 @@ async fn run(cli: Cli) -> Result<bool> {
             return Ok(true);
         }
         Command::ServeMcp { course } => {
+            ensure!(cli.canvas_profile.is_none(), "MCP only serves the synthetic fixture demo");
             mcp::serve(cli.db, course.into_iter().collect::<BTreeSet<_>>()).await?;
+            return Ok(true);
+        }
+        Command::CanvasCourses { origin } => {
+            ensure!(cli.canvas_profile.is_none(), "discover courses using --origin before creating a profile");
+            tokio::task::spawn_blocking(move || canvas::discover(&origin, cli.json)).await??;
+            return Ok(true);
+        }
+        Command::SyncCanvas => {
+            let path = cli.canvas_profile.as_deref().context("sync-canvas requires --canvas-profile")?;
+            ensure!(cli.db != Path::new("demo.sqlite"), "sync-canvas requires --db pointing to a separate local database");
+            let profile = canvas::LiveProfile::read(path)?;
+            tokio::task::spawn_blocking(move || canvas::sync(&cli.db, profile, cli.json)).await??;
             return Ok(true);
         }
         Command::RemainingWork { course_id, snapshot, time_zone } => Request::Work(WorkArgs {
@@ -156,7 +189,12 @@ async fn run(cli: Cli) -> Result<bool> {
             })
         }
     };
-    let answer = operations::dispatch(&cli.db, None, request)?;
+    let answer = if let Some(path) = &cli.canvas_profile {
+        let profile = canvas::LiveProfile::read(path)?;
+        operations::dispatch_scoped(&cli.db, &profile.scope(), Some(&profile.courses), request)?
+    } else {
+        operations::dispatch(&cli.db, None, request)?
+    };
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&answer)?);
     } else {

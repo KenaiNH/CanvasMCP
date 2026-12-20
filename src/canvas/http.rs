@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    fmt,
-    io::Read,
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeSet, fmt, io::Read, thread, time::Duration};
 
 use chrono::{DateTime, Utc};
 use reqwest::{
@@ -62,9 +56,13 @@ pub struct Origin(Url);
 impl Origin {
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         let url = Url::parse(value).ok().filter(|url| {
-            url.scheme() == "https" && url.host().is_some() && url.path() == "/"
-                && url.username().is_empty() && url.password().is_none()
-                && url.query().is_none() && url.fragment().is_none()
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.path() == "/"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
         });
         url.map(Self).ok_or_else(|| anyhow::anyhow!("Use a Canvas HTTPS origin, such as https://school.instructure.com, without a path, login, or query."))
     }
@@ -83,10 +81,17 @@ impl Origin {
     }
 
     fn permits(&self, url: &Url, path: &str) -> bool {
-        url.origin() == self.0.origin() && url.scheme() == "https" && url.path() == path
-            && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+        url.origin() == self.0.origin()
+            && url.scheme() == "https"
+            && url.path() == path
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
             && !url.query_pairs().any(|(key, _)| {
-                matches!(key.to_ascii_lowercase().as_str(), "access_token" | "as_user_id" | "as_user")
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "access_token" | "as_user_id" | "as_user"
+                )
             })
     }
 }
@@ -104,13 +109,17 @@ pub struct PageScan<T> {
 
 impl Http {
     pub fn new(origin: Origin, token: String) -> anyhow::Result<Self> {
-        anyhow::ensure!(!token.is_empty() && token.len() <= 4096
-            && token.bytes().all(|byte| byte.is_ascii_graphic()),
-            "Enter the Canvas token only, with no spaces.");
+        anyhow::ensure!(
+            !token.is_empty()
+                && token.len() <= 4096
+                && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            "Enter the Canvas token only, with no spaces."
+        );
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| anyhow::anyhow!("Invalid Canvas token format."))?;
         authorization.set_sensitive(true);
         let client = Client::builder()
+            .user_agent(concat!("CanvasMCP/", env!("CARGO_PKG_VERSION")))
             .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
@@ -118,7 +127,11 @@ impl Http {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| anyhow::anyhow!("Could not initialize the Canvas HTTPS client."))?;
-        Ok(Self { origin, client, authorization })
+        Ok(Self {
+            origin,
+            client,
+            authorization,
+        })
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Issue> {
@@ -169,7 +182,9 @@ impl Http {
     }
 
     fn request_once(&self, url: &Url) -> Result<(HeaderMap, Vec<u8>), Failure> {
-        let response = self.client.get(url.clone())
+        let response = self
+            .client
+            .get(url.clone())
             .header(AUTHORIZATION, self.authorization.clone())
             .header(ACCEPT, "application/json")
             .send()
@@ -182,11 +197,16 @@ impl Http {
                 retry_after: retry_after(&headers, Utc::now()),
             });
         }
-        if response.content_length().is_some_and(|length| length > MAX_BODY) {
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_BODY)
+        {
             return Err(Failure::new(Issue::InvalidResponse));
         }
         let mut bytes = Vec::new();
-        response.take(MAX_BODY + 1).read_to_end(&mut bytes)
+        response
+            .take(MAX_BODY + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| Failure::new(Issue::Transient))?;
         if bytes.len() as u64 > MAX_BODY {
             return Err(Failure::new(Issue::InvalidResponse));
@@ -203,7 +223,10 @@ struct Failure {
 
 impl Failure {
     fn new(issue: Issue) -> Self {
-        Self { issue, retry_after: None }
+        Self {
+            issue,
+            retry_after: None,
+        }
     }
 }
 
@@ -221,22 +244,32 @@ fn status_issue(status: StatusCode, authenticate: bool) -> Issue {
 
 fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    raw.parse::<u64>().map(Duration::from_secs).ok().or_else(|| {
-        let when = DateTime::parse_from_rfc2822(raw).ok()?.with_timezone(&Utc);
-        Some((when - now).to_std().unwrap_or_default())
-    })
+    raw.parse::<u64>()
+        .map(Duration::from_secs)
+        .ok()
+        .or_else(|| {
+            let when = DateTime::parse_from_rfc2822(raw).ok()?.with_timezone(&Utc);
+            Some((when - now).to_std().unwrap_or_default())
+        })
 }
 
-fn retry<T>(mut attempt: impl FnMut() -> Result<T, Failure>, mut pause: impl FnMut(Duration)) -> Result<T, Issue> {
+fn retry<T>(
+    mut attempt: impl FnMut() -> Result<T, Failure>,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, Issue> {
     for attempt_number in 1..=MAX_ATTEMPTS {
         let failure = match attempt() {
             Ok(result) => return Ok(result),
             Err(failure) => failure,
         };
-        if attempt_number == MAX_ATTEMPTS || !matches!(failure.issue, Issue::RateLimited | Issue::Transient) {
+        if attempt_number == MAX_ATTEMPTS
+            || !matches!(failure.issue, Issue::RateLimited | Issue::Transient)
+        {
             return Err(failure.issue);
         }
-        let delay = failure.retry_after.unwrap_or_else(|| Duration::from_millis(500 * (1 << (attempt_number - 1))));
+        let delay = failure
+            .retry_after
+            .unwrap_or_else(|| Duration::from_millis(500 * (1 << (attempt_number - 1))));
         if delay > MAX_RETRY_DELAY {
             return Err(failure.issue);
         }
@@ -250,7 +283,9 @@ fn next_link(headers: &HeaderMap) -> Result<Option<String>, Issue> {
     for header in headers.get_all(LINK) {
         let mut remaining = header.to_str().map_err(|_| Issue::InvalidResponse)?.trim();
         while !remaining.is_empty() {
-            let (url, parameters) = remaining.strip_prefix('<').and_then(|value| value.split_once('>'))
+            let (url, parameters) = remaining
+                .strip_prefix('<')
+                .and_then(|value| value.split_once('>'))
                 .ok_or(Issue::InvalidResponse)?;
             let mut quoted = false;
             let mut escaped = false;
@@ -269,14 +304,24 @@ fn next_link(headers: &HeaderMap) -> Result<Option<String>, Issue> {
             if quoted {
                 return Err(Issue::InvalidResponse);
             }
-            let (params, tail) = separator.map_or((parameters, ""), |index| (&parameters[..index], &parameters[index + 1..]));
+            let (params, tail) = separator.map_or((parameters, ""), |index| {
+                (&parameters[..index], &parameters[index + 1..])
+            });
             let params = params.trim();
             if !params.is_empty() && !params.starts_with(';') {
                 return Err(Issue::InvalidResponse);
             }
-            let follows = params.split(';').filter_map(|piece| piece.trim().split_once('='))
-                .any(|(key, value)| key.trim().eq_ignore_ascii_case("rel")
-                    && value.trim().trim_matches('"').split_whitespace().any(|word| word.eq_ignore_ascii_case("next")));
+            let follows = params
+                .split(';')
+                .filter_map(|piece| piece.trim().split_once('='))
+                .any(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("rel")
+                        && value
+                            .trim()
+                            .trim_matches('"')
+                            .split_whitespace()
+                            .any(|word| word.eq_ignore_ascii_case("next"))
+                });
             if follows && (url.is_empty() || next.replace(url.to_owned()).is_some()) {
                 return Err(Issue::InvalidResponse);
             }
@@ -294,18 +339,38 @@ mod tests {
     fn retry_is_bounded_and_does_not_repeat_access_failures() {
         let mut count = 0;
         let mut delays = Vec::new();
-        let result = retry(|| {
-            count += 1;
-            let status = if count == 1 { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::SERVICE_UNAVAILABLE };
-            Err::<(), _>(Failure::new(status_issue(status, false)))
-        }, |delay| delays.push(delay));
+        let result = retry(
+            || {
+                count += 1;
+                let status = if count == 1 {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                Err::<(), _>(Failure::new(status_issue(status, false)))
+            },
+            |delay| delays.push(delay),
+        );
         assert_eq!(result, Err(Issue::Transient));
         assert_eq!(count, 3);
         assert_eq!(delays, [Duration::from_millis(500), Duration::from_secs(1)]);
-        assert_eq!(retry(|| Err::<(), _>(Failure::new(Issue::Credentials)), |_| panic!("no credential retry")),
-            Err(Issue::Credentials));
-        assert_eq!(retry(|| Err::<(), _>(Failure { issue: Issue::RateLimited, retry_after: Some(Duration::from_secs(20)) }),
-            |_| panic!("do not shorten Retry-After")), Err(Issue::RateLimited));
+        assert_eq!(
+            retry(
+                || Err::<(), _>(Failure::new(Issue::Credentials)),
+                |_| panic!("no credential retry")
+            ),
+            Err(Issue::Credentials)
+        );
+        assert_eq!(
+            retry(
+                || Err::<(), _>(Failure {
+                    issue: Issue::RateLimited,
+                    retry_after: Some(Duration::from_secs(20))
+                }),
+                |_| panic!("do not shorten Retry-After")
+            ),
+            Err(Issue::RateLimited)
+        );
     }
 
     #[test]
@@ -313,9 +378,12 @@ mod tests {
         let origin = Origin::parse("https://canvas.example").unwrap();
         let path = "/api/v1/courses/5/assignments";
         let mut headers = HeaderMap::new();
-        headers.append(LINK, HeaderValue::from_static(
-            "<https://canvas.example/api/v1/courses/5/assignments?page=2,tail>; rel=\"next\"",
-        ));
+        headers.append(
+            LINK,
+            HeaderValue::from_static(
+                "<https://canvas.example/api/v1/courses/5/assignments?page=2,tail>; rel=\"next\"",
+            ),
+        );
         let next = next_link(&headers).unwrap().unwrap();
         assert!(origin.permits(&Url::parse(&next).unwrap(), path));
         for link in [
@@ -328,7 +396,13 @@ mod tests {
             assert!(!origin.permits(&Url::parse(link).unwrap(), path));
         }
         assert_eq!(status_issue(StatusCode::FOUND, false), Issue::Redirect);
-        assert_eq!(status_issue(StatusCode::UNAUTHORIZED, true), Issue::Credentials);
-        assert_eq!(status_issue(StatusCode::FORBIDDEN, false), Issue::Restricted);
+        assert_eq!(
+            status_issue(StatusCode::UNAUTHORIZED, true),
+            Issue::Credentials
+        );
+        assert_eq!(
+            status_issue(StatusCode::FORBIDDEN, false),
+            Issue::Restricted
+        );
     }
 }
