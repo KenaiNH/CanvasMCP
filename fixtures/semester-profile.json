@@ -1,0 +1,24 @@
+{
+  "semester_id": "spring-2027-demo",
+  "grade_scale": {"A": 4, "B": 3},
+  "rounding_places": 2,
+  "courses": [
+    {
+      "id": "design",
+      "title": "Introduction to Design",
+      "inclusion": "include",
+      "credit_hours": 3,
+      "canvas_course_id": "points-demo",
+      "scores": {"project": 80},
+      "solve_for": "final",
+      "effort_minutes": {"final": 120}
+    },
+    {
+      "id": "humanities",
+      "title": "Humanities Seminar",
+      "inclusion": "include",
+      "credit_hours": 3,
+      "projected_letter": "B"
+    }
+  ]
+}

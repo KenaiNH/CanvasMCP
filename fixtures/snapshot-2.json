@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "instance_id": "synthetic-canvas",
+  "student_id": "demo-student",
+  "snapshot_id": "s2",
+  "captured_at": "2027-01-12T12:00:00-05:00",
+  "courses": [
+    {
+      "id": "points-demo",
+      "title": "Introduction to Design",
+      "coverage": {
+        "assignments_complete": true,
+        "grading_complete": true,
+        "rubric_accessible": false,
+        "note": "The project rubric is inaccessible. The assignment and grading policy remain visible."
+      },
+      "policy": {
+        "model": "total_points",
+        "letter_cutoffs": {
+          "A": 90
+        },
+        "source_label": "Course grading policy, Introduction to Design"
+      },
+      "groups": [
+        {
+          "id": "coursework",
+          "title": "Coursework"
+        }
+      ],
+      "assignments": [
+        {
+          "id": "completed",
+          "group_id": "coursework",
+          "title": "Graded coursework",
+          "points_possible": 300,
+          "effective_due_at": "2027-01-04T20:00:00-05:00",
+          "availability": "closed",
+          "counts_toward_grade": true,
+          "submission": {
+            "state": "graded",
+            "posted_score": 270
+          }
+        },
+        {
+          "id": "project",
+          "group_id": "coursework",
+          "title": "Design project",
+          "points_possible": 100,
+          "effective_due_at": "2027-01-15T20:00:00-05:00",
+          "availability": "open",
+          "counts_toward_grade": true,
+          "submission": {
+            "state": "unsubmitted",
+            "posted_score": null
+          }
+        },
+        {
+          "id": "final",
+          "group_id": "coursework",
+          "title": "Final exam",
+          "points_possible": 200,
+          "effective_due_at": "2027-01-15T19:00:00-05:00",
+          "availability": "open",
+          "counts_toward_grade": true,
+          "submission": {
+            "state": "unsubmitted",
+            "posted_score": null
+          },
+          "due_date_claims": [
+            {
+              "kind": "syllabus",
+              "due_at": "2027-01-22T21:00:00-05:00",
+              "source_label": "Introduction to Design syllabus, exam schedule",
+              "excerpt": "The final exam is scheduled for January 22 at 9:00 p.m. Eastern."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "partial-demo",
+      "title": "Field Research",
+      "coverage": {
+        "assignments_complete": false,
+        "grading_complete": true,
+        "rubric_accessible": true,
+        "note": "Assignment page 2 was unavailable. Assignment visibility is incomplete."
+      },
+      "policy": {
+        "model": "total_points",
+        "letter_cutoffs": {
+          "A": 90
+        },
+        "source_label": "Course grading policy, Field Research"
+      },
+      "groups": [
+        {
+          "id": "research",
+          "title": "Research"
+        }
+      ],
+      "assignments": [
+        {
+          "id": "worksheet",
+          "group_id": "research",
+          "title": "Research worksheet",
+          "points_possible": 20,
+          "effective_due_at": "2027-01-15T17:00:00-05:00",
+          "availability": "closed",
+          "counts_toward_grade": true,
+          "submission": {
+            "state": "submitted_ungraded",
+            "posted_score": null
+          }
+        }
+      ]
+    }
+  ]
+}
