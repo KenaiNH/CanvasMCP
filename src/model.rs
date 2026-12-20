@@ -37,6 +37,17 @@ pub struct Coverage {
     pub grading_complete: bool,
     pub rubric_accessible: bool,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, SourceCoverage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCoverage {
+    pub state: String,
+    pub records: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_confirmed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +138,7 @@ pub enum ClaimKind {
 pub struct Snapshot {
     pub id: String,
     pub captured_at: DateTime<Utc>,
+    pub canvas_origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -155,10 +167,17 @@ pub struct Source {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl Snapshot {
     pub fn source(&self, course_id: &str, kind: &'static str, key: &str, label: String) -> Source {
+        let url = self.canvas_origin.as_deref().and_then(|origin| match kind {
+            "assignment" => Some(format!("{origin}/courses/{course_id}/assignments/{key}")),
+            "grading_policy" | "assignment_group" => Some(format!("{origin}/courses/{course_id}/grades")),
+            _ => None,
+        });
         Source {
             id: format!("{}/{course_id}/{kind}/{key}", self.id),
             snapshot_id: Some(self.id.clone()),
@@ -166,7 +185,23 @@ impl Snapshot {
             kind,
             label,
             excerpt: None,
+            url,
         }
+    }
+}
+
+pub struct Scope<'a> {
+    pub instance_id: &'a str,
+    pub student_id: &'a str,
+}
+
+impl Scope<'_> {
+    pub fn fixture() -> Scope<'static> {
+        Scope { instance_id: DEMO_INSTANCE, student_id: DEMO_STUDENT }
+    }
+
+    pub fn is_fixture(&self) -> bool {
+        self.instance_id == DEMO_INSTANCE && self.student_id == DEMO_STUDENT
     }
 }
 

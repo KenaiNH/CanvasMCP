@@ -8,36 +8,45 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    Assignment, CourseSnapshot, Coverage, DEMO_INSTANCE, DEMO_STUDENT, DueDateClaim, Fixture,
-    GradingPolicy, Group, ObservedAssignment, Snapshot, Submission,
+    Assignment, CourseSnapshot, Coverage, DueDateClaim, Fixture, GradingPolicy, Group,
+    ObservedAssignment, Scope, Snapshot, Submission,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const FIXTURE_SCHEMA: i64 = 1;
+const LIVE_SCHEMA: i64 = 2;
 
 pub fn read_only(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .context("could not open the demo database; run sync-fixture first")?;
+        .context("could not open the snapshot database; import a snapshot first")?;
     db.busy_timeout(Duration::from_secs(5))?;
     ensure!(
-        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == SCHEMA_VERSION,
-        "unsupported database schema; use a demo database created by this binary"
+        matches!(schema_version(&db)?, FIXTURE_SCHEMA | LIVE_SCHEMA),
+        "unsupported snapshot database schema"
     );
     Ok(db)
 }
 
 pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
-    let mut db = Connection::open(path).context("could not open the database for fixture import")?;
+    let mut db = Connection::open(path).context("could not open the database for snapshot import")?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = schema_version(&tx)?;
+    let scope = Scope { instance_id: &fixture.instance_id, student_id: &fixture.student_id };
+    let live = !scope.is_fixture();
     match version {
         0 => {
             tx.execute_batch(include_str!("../migrations/001_init.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", FIXTURE_SCHEMA)?;
         }
-        SCHEMA_VERSION => {}
+        FIXTURE_SCHEMA | LIVE_SCHEMA => {}
         _ => bail!("unsupported database schema version"),
+    }
+    ensure_scope(&tx, &scope)?;
+    ensure!(version != LIVE_SCHEMA || live, "use a separate database for the fixture demo");
+    if live && version != LIVE_SCHEMA {
+        tx.execute_batch(include_str!("../migrations/002_source_coverage.sql"))?;
+        tx.pragma_update(None, "user_version", LIVE_SCHEMA)?;
     }
 
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(fixture)?));
@@ -63,10 +72,15 @@ pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
         let id = &course.id;
         tx.execute("INSERT INTO courses VALUES (?1, ?2, ?3)", params![snap, id, course.title])?;
         tx.execute(
-            "INSERT INTO coverage VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO coverage (snapshot_id, course_id, assignments_complete, grading_complete, rubric_accessible, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![snap, id, course.coverage.assignments_complete, course.coverage.grading_complete,
                 course.coverage.rubric_accessible, course.coverage.note],
         )?;
+        if live {
+            tx.execute("UPDATE coverage SET sources = ?3 WHERE snapshot_id = ?1 AND course_id = ?2",
+                params![snap, id, serde_json::to_string(&course.coverage.sources)?])?;
+        }
         tx.execute(
             "INSERT INTO grading_policies VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![snap, id, enum_code(course.policy.model)?, course.policy.rounding_places,
@@ -103,6 +117,7 @@ pub fn sync(path: &Path, fixture: &Fixture) -> Result<bool> {
 
 pub fn load_course(
     db: &Connection,
+    scope: &Scope<'_>,
     course_id: &str,
     snapshot_id: Option<&str>,
 ) -> Result<Option<CourseSnapshot>> {
@@ -112,14 +127,14 @@ pub fn load_course(
          WHERE s.instance_id = ?1 AND s.student_id = ?2 AND c.id = ?3
            AND (?4 IS NULL OR s.id = ?4)
          ORDER BY s.captured_ms DESC LIMIT 1",
-        params![DEMO_INSTANCE, DEMO_STUDENT, course_id, snapshot_id],
-        |row| Ok((read_snapshot(row)?, row.get::<_, String>(2)?)),
+        params![scope.instance_id, scope.student_id, course_id, snapshot_id],
+        |row| Ok((read_snapshot(row, scope)?, row.get::<_, String>(2)?)),
     ).optional()?;
     let Some((snapshot, title)) = selected else {
         return Ok(None);
     };
     let key = params![snapshot.id, course_id];
-    let coverage = db.query_row(
+    let mut coverage = db.query_row(
         "SELECT assignments_complete, grading_complete, rubric_accessible, note
          FROM coverage WHERE snapshot_id = ?1 AND course_id = ?2",
         key,
@@ -128,8 +143,16 @@ pub fn load_course(
             grading_complete: row.get(1)?,
             rubric_accessible: row.get(2)?,
             note: row.get(3)?,
+            sources: BTreeMap::new(),
         }),
     )?;
+    if !scope.is_fixture() {
+        let sources: String = db.query_row(
+            "SELECT sources FROM coverage WHERE snapshot_id = ?1 AND course_id = ?2",
+            key, |row| row.get(0),
+        )?;
+        coverage.sources = serde_json::from_str(&sources)?;
+    }
     let letter_cutoffs = db.prepare(
         "SELECT letter, percentage FROM letter_cutoffs WHERE snapshot_id = ?1 AND course_id = ?2",
     )?.query_map(key, |row| Ok((row.get(0)?, parse_text(row, 1)?)))?
@@ -172,8 +195,8 @@ pub fn load_course(
                AND s.captured_ms < ?4 ORDER BY s.captured_ms DESC",
         )?;
         let history = statement.query_map(
-            params![DEMO_INSTANCE, DEMO_STUDENT, course_id, snapshot.captured_at.timestamp_millis()],
-            |row| Ok((read_snapshot(row)?, row.get::<_, bool>(2)?)),
+            params![scope.instance_id, scope.student_id, course_id, snapshot.captured_at.timestamp_millis()],
+            |row| Ok((read_snapshot(row, scope)?, row.get::<_, bool>(2)?)),
         )?;
         for entry in history {
             let (prior, complete) = entry?;
@@ -238,11 +261,24 @@ fn load_assignments(db: &Connection, course_id: &str, snap_id: &str) -> Result<V
     Ok(assignments)
 }
 
-fn read_snapshot(row: &Row<'_>) -> rusqlite::Result<Snapshot> {
+fn read_snapshot(row: &Row<'_>, scope: &Scope<'_>) -> rusqlite::Result<Snapshot> {
     let millis = row.get(1)?;
     let captured_at = DateTime::<Utc>::from_timestamp_millis(millis)
         .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, millis))?;
-    Ok(Snapshot { id: row.get(0)?, captured_at })
+    Ok(Snapshot { id: row.get(0)?, captured_at, canvas_origin: (!scope.is_fixture()).then(|| scope.instance_id.to_owned()) })
+}
+
+pub fn ensure_scope(db: &Connection, scope: &Scope<'_>) -> Result<()> {
+    let other_scope = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM snapshots WHERE instance_id != ?1 OR student_id != ?2)",
+        params![scope.instance_id, scope.student_id], |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(!other_scope, "the database belongs to a different snapshot profile; use a separate database");
+    Ok(())
+}
+
+fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
 fn decimal_text(value: Option<Decimal>) -> Option<String> {

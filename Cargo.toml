@@ -11,6 +11,8 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 num-rational = "0.4"
 num-traits = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+rpassword = "7"
 rmcp = { version = "3.16", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust_decimal = { version = "1", features = ["serde-arbitrary-precision"] }

@@ -38,6 +38,7 @@ fn normalize(fixture: &mut Fixture) -> Result<()> {
     unique_ids(fixture.courses.iter().map(|course| course.id.as_str()), "course")?;
     fixture.courses.sort_by(|a, b| a.id.cmp(&b.id));
     for course in &mut fixture.courses {
+        ensure!(course.coverage.sources.is_empty(), "source-level live coverage is reserved for Canvas sync");
         unique_ids(course.groups.iter().map(|group| group.id.as_str()), "group")?;
         unique_ids(course.assignments.iter().map(|item| item.id.as_str()), "assignment")?;
         course.policy.unsupported_rules.sort();

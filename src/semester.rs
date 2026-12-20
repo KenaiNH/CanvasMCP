@@ -256,6 +256,7 @@ pub fn run(
             let Some(course) = storage::load_course(
                 tx.as_ref()
                     .expect("linked included courses use a read transaction"),
+                &crate::model::Scope::fixture(),
                 id,
                 request.snapshot_id.as_deref(),
             )?

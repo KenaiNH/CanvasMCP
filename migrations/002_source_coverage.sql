@@ -1,0 +1,1 @@
+ALTER TABLE coverage ADD COLUMN sources TEXT NOT NULL DEFAULT '{}';

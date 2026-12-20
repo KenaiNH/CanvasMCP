@@ -29,7 +29,7 @@ pub async fn serve(db_path: PathBuf, mut courses: BTreeSet<String>) -> Result<()
         courses.extend(DEMO_COURSES.map(str::to_owned));
     }
     ensure!(courses.iter().all(|id| scope_id(id)), "invalid allowlisted course ID");
-    storage::read_only(&db_path)?;
+    storage::ensure_scope(&storage::read_only(&db_path)?, &crate::model::Scope::fixture())?;
     let trace_output = tracing_subscriber::fmt::layer()
         .json()
         .with_writer(std::io::stderr)

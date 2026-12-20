@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     grade::{self, PlanArgs, PlanIssue},
     impact::{self, ImpactScenario},
-    model::{Availability, ClaimKind, CourseSnapshot, ObservedAssignment, Snapshot, Source, SubmissionState, scope_id},
+    model::{Availability, ClaimKind, CourseSnapshot, ObservedAssignment, Scope, Snapshot, Source, SubmissionState, scope_id},
     semester::{self, SemesterArgs}, storage,
 };
 
@@ -108,7 +108,16 @@ impl Answer {
 }
 
 pub fn dispatch(db_path: &Path, allowed_courses: Option<&BTreeSet<String>>, request: Request) -> Result<Answer> {
+    dispatch_scoped(db_path, &Scope::fixture(), allowed_courses, request)
+}
+
+pub fn dispatch_scoped(
+    db_path: &Path, scope: &Scope<'_>, allowed_courses: Option<&BTreeSet<String>>, request: Request,
+) -> Result<Answer> {
     if let Request::Semester(input) = &request {
+        if !scope.is_fixture() {
+            return Ok(Answer::error("denied", "Semester GPA planning uses synthetic snapshots in this milestone."));
+        }
         return semester::run(db_path, allowed_courses, input);
     }
     let (course_id, snapshot_ids) = match &request {
@@ -121,19 +130,20 @@ pub fn dispatch(db_path: &Path, allowed_courses: Option<&BTreeSet<String>>, requ
         return Ok(Answer::error("invalid_input", "Use a valid course and snapshot ID."));
     }
     if allowed_courses.is_some_and(|allowed| !allowed.contains(course_id)) {
-        return Ok(Answer::error("denied", "This course is outside the configured demo scope."));
+        return Ok(Answer::error("denied", "This course is outside the configured scope."));
     }
     let db = storage::read_only(db_path)?;
     // Both sides of a diff and the history used for stale observations share one read transaction.
     let tx = db.unchecked_transaction()?;
-    let Some(course) = storage::load_course(&tx, course_id, snapshot_ids[0])? else {
+    storage::ensure_scope(&tx, scope)?;
+    let Some(course) = storage::load_course(&tx, scope, course_id, snapshot_ids[0])? else {
         return Ok(Answer::error("not_found", "No imported snapshot matches the course and snapshot selection."));
     };
     match &request {
         Request::Work(input) => Ok(with_zone(input.time_zone.as_deref(), |zone| remaining(&course, zone))),
         Request::Plan(input) => Ok(with_zone(input.time_zone.as_deref(), |zone| plan(&course, input, zone))),
         Request::Diff(input) => {
-            let Some(prior) = storage::load_course(&tx, course_id, Some(&input.from_snapshot_id))? else {
+            let Some(prior) = storage::load_course(&tx, scope, course_id, Some(&input.from_snapshot_id))? else {
                 return Ok(Answer::error("not_found", "No imported snapshot matches the earlier selection."));
             };
             if prior.snapshot.captured_at >= course.snapshot.captured_at {
@@ -265,6 +275,20 @@ fn plan(course: &CourseSnapshot, input: &PlanArgs, zone: Tz) -> Answer {
         "Estimates apply to the visible assignments and recorded grading rules in this snapshot.".into(),
         "Unposted scenario scores are hypothetical. Posted scores are fixed.".into(),
     ];
+    if course.snapshot.canvas_origin.is_some() {
+        assumptions.push("Canvas estimates describe the assignments visible to this student. Unpublished work, off-platform work, and instructor adjustments can change the result.".into());
+        for (feed, detail) in &course.coverage.sources {
+            if detail.user_confirmed {
+                let label = match feed.as_str() {
+                    "late_policy" => "Student confirmed that automatic late and missing deductions do not apply.",
+                    "grading_periods" => "Student confirmed that the entire course uses one grading period.",
+                    _ => continue,
+                };
+                assumptions.push(label.into());
+                sources.push(course.snapshot.source(&course.course_id, "user_confirmation", feed, label.into()));
+            }
+        }
+    }
     if let Some(places) = course.policy.rounding_places {
         assumptions.push(format!("The recorded policy rounds the final percentage half up to {places} decimal places."));
     }
@@ -459,7 +483,7 @@ fn coverage_source(course: &CourseSnapshot) -> Source {
 }
 
 pub(crate) fn user_source(id: &str, label: String) -> Source {
-    Source { id: format!("user/{id}"), snapshot_id: None, as_of: None, kind: "user_input", label, excerpt: None }
+    Source { id: format!("user/{id}"), snapshot_id: None, as_of: None, kind: "user_input", label, excerpt: None, url: None }
 }
 
 fn coverage_status(course: &CourseSnapshot) -> &'static str {
