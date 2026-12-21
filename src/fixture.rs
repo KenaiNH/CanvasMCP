@@ -78,6 +78,7 @@ fn unique_ids<'a>(ids: impl Iterator<Item = &'a str>, kind: &str) -> Result<()> 
 
 fn normalize_assignment(item: &mut Assignment) -> Result<()> {
     ensure!(item.display_due_text.is_none(), "display-only due dates are reserved for browser captures");
+    ensure!(item.submission.displayed_grade.is_none(), "displayed assignment grades are reserved for browser captures");
     item.points_possible = item.points_possible.map(|value| value.normalize());
     item.submission.posted_score = item.submission.posted_score.map(|value| value.normalize());
     ensure!(

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "CanvasMCP Local Refresh",
-  "version": "0.1.0",
-  "description": "Cache your visible Canvas Grades rows for selected courses on this computer.",
+  "version": "0.1.4",
+  "description": "Cache your visible Canvas Grades when you visit courses on your approved Canvas site.",
   "permissions": ["nativeMessaging", "scripting", "storage"],
   "optional_host_permissions": ["https://*/*"],
   "background": {"service_worker": "worker.js", "type": "module"},

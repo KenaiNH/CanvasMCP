@@ -3,6 +3,7 @@ import {readGrades} from "./reader.js";
 const HOST = "com.canvasmcp.browser_capture";
 const QUIET_MS = 60_000;
 const running = new Set();
+const captureWindows = new Set();
 let pendingWrites = Promise.resolve();
 
 const siteAccess = origin => ({origins: ["https://" + new URL(origin).hostname + "/*"]});
@@ -14,14 +15,15 @@ function native(message) {
     return work;
 }
 
-function selectedCourse(config, url) {
-    if (!config || !url) return null;
+function courseFromUrl(origin, url) {
+    if (!origin || !url) return null;
     const page = new URL(url);
-    if (page.origin !== config.origin ||
+    if (page.origin !== origin ||
         [...page.searchParams.keys()].some(key => /^(as_user_id|student_id)$/i.test(key))) return null;
-    const match = /^\/courses\/([1-9]\d*)(?:\/|$)/.exec(page.pathname);
-    return match && config.courses.includes(match[1]) ? match[1] : null;
+    return /^\/courses\/([1-9]\d{0,19})(?:\/|$)/.exec(page.pathname)?.[1] || null;
 }
+
+const allowsCourse = (host, course) => host.all_visited_courses || host.courses.includes(course);
 
 async function readPage(tabId, origin, course, identityOnly) {
     for (let attempt = 0; attempt < 9; attempt++) {
@@ -43,17 +45,30 @@ async function withGrades(tab, config, course, action) {
     if (page.pathname.replace(/\/$/, "") === path && !page.search &&
         ["", "#assignments"].includes(page.hash)) return action(tab.id);
 
-    // Open an ordinary first-party Grades view in an inactive tab. There are no extension HTTP requests.
-    const child = await chrome.tabs.create({active: false, url: "about:blank", windowId: tab.windowId});
+    // Keep normal Canvas navigation in its own minimized window so the user's tab strip stays put.
+    const capture = await chrome.windows.create({
+        url: "about:blank", type: "popup", focused: false, state: "minimized", incognito: tab.incognito,
+    });
+    const windowId = capture?.id;
+    if (windowId == null) throw new Error("grades_window_unavailable");
+    const childId = capture.tabs?.[0]?.id;
+    captureWindows.add(windowId);
+    let focusedByUser = false;
+    const focused = id => { if (id === windowId) focusedByUser = true; };
+    chrome.windows.onFocusChanged.addListener(focused);
     let timeout;
     let observe;
     let closed;
     try {
+        if (childId == null || capture.state !== "minimized" || capture.focused) {
+            throw new Error("grades_window_unavailable");
+        }
         const ready = new Promise((resolve, reject) => {
             observe = (tabId, change, changedTab) => {
-                if (tabId === child.id && change.status === "complete" && changedTab.url && changedTab.url !== "about:blank") {
+                if (tabId === childId && change.status === "complete" && changedTab.url && changedTab.url !== "about:blank") {
                     const actual = changedTab.url && new URL(changedTab.url);
-                    if (actual?.origin !== config.origin || actual.pathname.replace(/\/$/, "") !== path || actual.search) {
+                    if (changedTab.windowId !== windowId || actual.origin !== config.origin ||
+                        actual.pathname.replace(/\/$/, "") !== path || actual.search) {
                         reject(new Error("unexpected_grades_page"));
                     } else {
                         resolve();
@@ -61,24 +76,31 @@ async function withGrades(tab, config, course, action) {
                 }
             };
             closed = tabId => {
-                if (tabId === child.id) reject(new Error("grades_tab_closed"));
+                if (tabId === childId) reject(new Error("grades_tab_closed"));
             };
             chrome.tabs.onUpdated.addListener(observe);
             chrome.tabs.onRemoved.addListener(closed);
             timeout = setTimeout(() => reject(new Error("grades_timeout")), 12_000);
         });
         // Register update handling before navigation and attach a rejection handler immediately.
-        await Promise.all([ready, chrome.tabs.update(child.id, {url: config.origin + path})]);
-        return await action(child.id);
+        await Promise.all([ready, chrome.tabs.update(childId, {url: config.origin + path})]);
+        return await action(childId);
     } finally {
         clearTimeout(timeout);
         if (observe) chrome.tabs.onUpdated.removeListener(observe);
         if (closed) chrome.tabs.onRemoved.removeListener(closed);
         try {
-            const state = await chrome.tabs.get(child.id);
-            if (!state.active) await chrome.tabs.remove(child.id);
+            const state = await chrome.windows.get(windowId, {populate: true});
+            const tabs = state.tabs || [];
+            if (!focusedByUser && !state.focused && state.state === capture.state &&
+                tabs.length === 1 && tabs[0].id === childId) {
+                await chrome.windows.remove(windowId);
+            }
         } catch {
-            // The user may have closed the temporary tab.
+            // The user may have closed the temporary window.
+        } finally {
+            chrome.windows.onFocusChanged.removeListener(focused);
+            captureWindows.delete(windowId);
         }
     }
 }
@@ -89,6 +111,7 @@ async function remember(result, course) {
         status: result.status, course, checked: new Date().toISOString(),
         lastSaved: result.as_of || previous?.lastSaved,
         lastSavedCourse: result.as_of ? course : previous?.lastSavedCourse,
+        lastSavedTitle: result.as_of ? result.course_title : previous?.lastSavedTitle,
         count: result.count ?? previous?.count,
         ready: result.grade_planning_ready ?? previous?.ready,
     };
@@ -98,7 +121,7 @@ async function remember(result, course) {
 
 async function refresh(tab, force = false) {
     const {captureConfig: config} = await chrome.storage.local.get("captureConfig");
-    const course = selectedCourse(config, tab?.url);
+    const course = courseFromUrl(config?.origin, tab?.url);
     if (!config?.enabled || !course) return {status: "not_selected_course"};
     if (running.has(course)) return {status: "refresh_in_progress"};
     running.add(course);
@@ -106,16 +129,22 @@ async function refresh(tab, force = false) {
         const key = "visit:" + course;
         const recent = (await chrome.storage.session.get(key))[key];
         if (!force && recent && Date.now() - recent < QUIET_MS) return {status: "recently_checked"};
-        await chrome.storage.session.set({[key]: Date.now()});
+        const host = await native({action: "config"});
+        if (host.status !== "ready") return remember(host, course);
+        if (host.origin !== config.origin || host.student !== config.student) {
+            return remember({status: "profile_mismatch"}, course);
+        }
+        if (!allowsCourse(host, course)) return {status: "not_selected_course"};
         const response = await withGrades(tab, config, course, async tabId => {
             const result = await readPage(tabId, config.origin, course, false);
             if (result.status !== "ready") return result;
             if (result.page.identity.student !== config.student) return {status: "student_mismatch"};
             const current = (await chrome.storage.local.get("captureConfig")).captureConfig;
-            if (!current?.enabled || selectedCourse(current, tab.url) !== course ||
-                current.student !== config.student || current.origin !== config.origin) return {status: "paused"};
+            if (!current?.enabled || current.student !== config.student ||
+                current.origin !== config.origin) return {status: "paused"};
             return native({action: "save", page: result.page});
         });
+        if (response.status === "saved") await chrome.storage.session.set({[key]: Date.now()});
         return remember(response, course);
     } catch {
         return remember({status: "refresh_failed"}, course);
@@ -125,11 +154,13 @@ async function refresh(tab, force = false) {
 }
 
 chrome.tabs.onUpdated.addListener((_id, change, tab) => {
-    if (tab.active && (change.status === "complete" || (change.url && tab.status === "complete"))) {
+    if (!captureWindows.has(tab.windowId) && tab.active &&
+        (change.status === "complete" || (change.url && tab.status === "complete"))) {
         void refresh(tab).catch(() => {});
     }
 });
-chrome.tabs.onActivated.addListener(({tabId}) => {
+chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
+    if (captureWindows.has(windowId)) return;
     void chrome.tabs.get(tabId).then(tab => {
         if (tab.status === "complete") return refresh(tab);
     }).catch(() => {});
@@ -159,19 +190,21 @@ async function act(request) {
     if (request.action === "refresh") return refresh(tab, true);
     if (request.action !== "enable") return {status: "invalid_request"};
     const config = await native({action: "config"});
-    const course = selectedCourse(config, tab?.url);
-    if (config.status !== "ready" || !course ||
+    const course = courseFromUrl(config.origin, tab?.url);
+    if (config.status !== "ready" || !course || !allowsCourse(config, course) ||
+        (!request.allVisitedCourses && !config.courses.includes(course)) ||
         !await chrome.permissions.contains(siteAccess(config.origin))) {
         return {status: "open_selected_course"};
     }
     return withGrades(tab, config, course, async tabId => {
         const result = await readPage(tabId, config.origin, course, true);
         if (result.status !== "ready") return result;
-        const binding = await native({action: "bind", page: result.identity});
+        const binding = await native({action: "bind", page: result.identity,
+            all_visited_courses: request.allVisitedCourses === true});
         if (binding.status !== "bound") return binding;
         const student = result.identity.student;
         await chrome.storage.local.set({captureConfig: {
-            enabled: true, origin: config.origin, student, courses: config.courses,
+            enabled: true, origin: config.origin, student,
         }});
         const capture = await readPage(tabId, config.origin, course, false);
         if (capture.status !== "ready") return remember(capture, course);

@@ -206,6 +206,8 @@ struct WorkItem<'a> {
     points_possible: Option<rust_decimal::Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     posted_score: Option<rust_decimal::Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    displayed_grade: Option<&'a str>,
     counts_toward_grade: bool,
     group_id: &'a str,
     state: &'static str,
@@ -251,7 +253,7 @@ fn assignment_view<'a>(
     let stale = observed_in.id != course.snapshot.id;
     let state = match item.submission.state {
         SubmissionState::Excused => "excused",
-        SubmissionState::Graded if item.submission.posted_score.is_some() => "graded",
+        SubmissionState::Graded if item.submission.posted_score.is_some() || item.submission.displayed_grade.is_some() => "graded",
         SubmissionState::SubmittedUngraded => "awaiting_grade",
         SubmissionState::Unsubmitted if !stale => match item.availability {
             Availability::Open if item.effective_due_at.is_some_and(|due| due < course.snapshot.captured_at) => "actionable_overdue",
@@ -267,6 +269,7 @@ fn assignment_view<'a>(
         display_due_text: item.display_due_text.as_deref(),
         planning_due_at: planning_due.map(|due| local(due, zone)), due_date_claims: claims,
         points_possible: item.points_possible, posted_score: item.submission.posted_score,
+        displayed_grade: item.submission.displayed_grade.as_deref(),
         counts_toward_grade: item.counts_toward_grade,
         group_id: &item.group_id, state, availability: item.availability,
         stale, observed_at: observed_in.captured_at, source_ids, sort_due: planning_due,

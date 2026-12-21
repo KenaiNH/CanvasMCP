@@ -41,6 +41,8 @@ struct Profile {
     origin: String,
     student_id: u64,
     courses: Vec<ProfileCourse>,
+    #[serde(default)]
+    all_visited_courses: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,7 +55,7 @@ struct ProfileCourse {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
     Config,
-    Bind { page: Identity },
+    Bind { page: Identity, all_visited_courses: Option<bool> },
     Save { page: GradePage },
 }
 
@@ -88,6 +90,7 @@ struct Row {
     due_text: Option<String>,
     points_possible: Option<Decimal>,
     posted_score: Option<Decimal>,
+    displayed_grade: Option<String>,
     state: SubmissionState,
     excluded: bool,
 }
@@ -141,13 +144,24 @@ fn dispatch(folder: &Path, bridge: &Bridge, message: Message) -> Value {
         Message::Config => json!({
             "status":"ready", "origin":bridge.origin, "courses":bridge.courses.iter().map(u64::to_string).collect::<Vec<_>>(),
             "student":profile.as_ref().map(|profile| profile.student_id.to_string()),
+            "all_visited_courses": profile.as_ref().is_some_and(|profile| profile.all_visited_courses),
         }),
-        Message::Bind { page } => {
-            let Some((student, _)) = match_page(bridge, &page) else {
+        Message::Bind { page, all_visited_courses } => {
+            let allow_visited = profile.as_ref().is_some_and(|profile| profile.all_visited_courses);
+            let Some((student, _)) = match_page(bridge, &page, allow_visited) else {
                 return json!({"status":"out_of_scope"});
             };
-            if let Some(existing) = profile {
-                return json!({"status":if existing.student_id == student {"bound"} else {"student_mismatch"}});
+            if let Some(mut existing) = profile {
+                if existing.student_id != student {
+                    return json!({"status":"student_mismatch"});
+                }
+                if let Some(allow_visited) = all_visited_courses.filter(|enabled| *enabled != existing.all_visited_courses) {
+                    existing.all_visited_courses = allow_visited;
+                    if replace_profile(&profile_path, &existing).is_err() {
+                        return json!({"status":"profile_write_failed"});
+                    }
+                }
+                return json!({"status":"bound"});
             }
             let value = Profile {
                 origin: bridge.origin.clone(),
@@ -157,6 +171,7 @@ fn dispatch(folder: &Path, bridge: &Bridge, message: Message) -> Value {
                     .iter()
                     .map(|id| ProfileCourse { id: *id })
                     .collect(),
+                all_visited_courses: all_visited_courses.unwrap_or_default(),
             };
             let result = OpenOptions::new()
                 .write(true)
@@ -171,7 +186,7 @@ fn dispatch(folder: &Path, bridge: &Bridge, message: Message) -> Value {
             let Some(profile) = profile else {
                 return json!({"status":"student_not_bound"});
             };
-            let Some((student, course)) = match_page(bridge, &page.identity) else {
+            let Some((student, course)) = match_page(bridge, &page.identity, profile.all_visited_courses) else {
                 return json!({"status":"out_of_scope"});
             };
             if student != profile.student_id {
@@ -201,6 +216,7 @@ fn dispatch(folder: &Path, bridge: &Bridge, message: Message) -> Value {
                 return json!({"status":"snapshot_write_failed"});
             }
             json!({"status":"saved","count":count,"snapshot":snapshot.snapshot_id,"as_of":snapshot.captured_at,
+                "course_title":snapshot.courses[0].title,
                 "grade_planning_ready":snapshot.courses[0].coverage.grading_complete
                     && snapshot.courses[0].coverage.assignments_complete})
         }
@@ -219,10 +235,19 @@ fn profile_matches(bridge: &Bridge, profile: &Profile) -> bool {
             == bridge.courses
 }
 
-fn match_page(bridge: &Bridge, page: &Identity) -> Option<(u64, u64)> {
+fn replace_profile(path: &Path, profile: &Profile) -> Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().context("missing browser profile directory")?)?;
+    serde_json::to_writer_pretty(&mut staged, profile)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+fn match_page(bridge: &Bridge, page: &Identity, all_visited_courses: bool) -> Option<(u64, u64)> {
     let course = id(&page.course)?;
     let student = id(&page.student)?;
-    (page.origin == bridge.origin && bridge.courses.contains(&course)).then_some((student, course))
+    (page.origin == bridge.origin && (all_visited_courses || bridge.courses.contains(&course)))
+        .then_some((student, course))
 }
 
 fn normalize(
@@ -264,9 +289,10 @@ fn normalize(
             "invalid or duplicate assignment"
         );
         ensure!(
-            (row.state == SubmissionState::Graded) == row.posted_score.is_some(),
+            (row.state == SubmissionState::Graded) == (row.posted_score.is_some() || row.displayed_grade.is_some()),
             "inconsistent posted score"
         );
+        ensure!(row.displayed_grade.as_deref().is_none_or(valid_displayed_grade), "invalid displayed grade");
         let label = row
             .group
             .as_deref()
@@ -303,6 +329,7 @@ fn normalize(
             submission: Submission {
                 state: row.state,
                 posted_score: row.posted_score,
+                displayed_grade: row.displayed_grade,
             },
             due_date_claims: Vec::new(),
         });
@@ -392,6 +419,11 @@ fn id(value: &str) -> Option<u64> {
     (id > 0 && id.to_string() == value).then_some(id)
 }
 
+fn valid_displayed_grade(grade: &str) -> bool {
+    matches!(grade.as_bytes(), [b'A'..=b'Z'] | [b'A'..=b'Z', b'+' | b'-']) ||
+        grade.strip_suffix('%').is_some_and(|percent| percent.parse::<Decimal>().is_ok())
+}
+
 fn clean(value: &str, max: usize) -> Result<String> {
     let label = value.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure!(
@@ -453,6 +485,7 @@ mod tests {
             origin: "https://canvas.example".into(),
             student_id: 42,
             courses: vec![ProfileCourse { id: 10 }],
+            all_visited_courses: false,
         }
     }
 
@@ -463,7 +496,8 @@ mod tests {
             "canvas_total":{"percent":"87.65","letter":null,"basis":"graded_only"},"items":[
                 {"id":"25","title":"Paper","points_possible":"10","posted_score":"0","due_text":"Jan 12 by 11:59pm",
                  "state":"graded","excluded":false},
-                {"id":"26","title":"Final","points_possible":"90","state":"unknown","excluded":false}
+                {"id":"26","title":"Final","points_possible":"90","state":"unknown","excluded":false},
+                {"id":"27","title":"Quiz","displayed_grade":"92.86%","state":"graded","excluded":false}
             ]
         })).unwrap()
     }
@@ -503,6 +537,11 @@ mod tests {
             course.assignments[1].assignment.submission.state,
             SubmissionState::Unknown
         );
+        let quiz = &course.assignments[2].assignment;
+        assert_eq!(quiz.submission.state, SubmissionState::Graded);
+        assert_eq!(quiz.submission.displayed_grade.as_deref(), Some("92.86%"));
+        assert!(quiz.submission.posted_score.is_none());
+        assert!(quiz.points_possible.is_none());
         assert!(storage::ensure_scope(&db, &crate::model::Scope::fixture()).is_err());
     }
 
@@ -515,11 +554,39 @@ mod tests {
             extension_id: "abcdefghijklmnopabcdefghijklmnop".into(),
         };
         let mut page = page();
-        assert_eq!(match_page(&bridge, &page.identity), Some((42, 10)));
+        assert_eq!(match_page(&bridge, &page.identity, false), Some((42, 10)));
         page.identity.course = "11".into();
-        assert_eq!(match_page(&bridge, &page.identity), None);
+        assert_eq!(match_page(&bridge, &page.identity, false), None);
         let header = ((MAX_MESSAGE + 1) as u32).to_le_bytes();
         let mut incoming = header.as_slice();
         assert!(read_frame(&mut incoming).is_err());
+    }
+
+    #[test]
+    fn visited_course_capture_keeps_the_bound_student_and_origin() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = Bridge {
+            origin: profile().origin,
+            courses: BTreeSet::from([10]),
+            extension_id: "abcdefghijklmnopabcdefghijklmnop".into(),
+        };
+        let bind = Message::Bind { page: page().identity, all_visited_courses: None };
+        assert_eq!(dispatch(folder.path(), &bridge, bind)["status"], "bound");
+        let course_11 = || {
+            let mut grade = page();
+            grade.identity.course = "11".into();
+            grade
+        };
+        assert_eq!(dispatch(folder.path(), &bridge, Message::Save { page: course_11() })["status"], "out_of_scope");
+        let bind = Message::Bind { page: page().identity, all_visited_courses: Some(true) };
+        assert_eq!(dispatch(folder.path(), &bridge, bind)["status"], "bound");
+        assert_eq!(dispatch(folder.path(), &bridge, Message::Save { page: course_11() })["status"], "saved");
+
+        let mut wrong_student = course_11();
+        wrong_student.identity.student = "43".into();
+        assert_eq!(dispatch(folder.path(), &bridge, Message::Save { page: wrong_student })["status"], "student_mismatch");
+        let mut wrong_origin = course_11();
+        wrong_origin.identity.origin = "https://elsewhere.example".into();
+        assert_eq!(dispatch(folder.path(), &bridge, Message::Save { page: wrong_origin })["status"], "out_of_scope");
     }
 }

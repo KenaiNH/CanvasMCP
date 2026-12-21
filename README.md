@@ -105,7 +105,7 @@ By default the planner returns up to three examples. Use `max_scenarios` or `--m
 
 ## Grading and data boundaries
 
-Milestone 3 adds a separate, local CLI path for an authorized Canvas test course. See the [Windows live proof](docs/live-canvas.md) for token entry, profile setup, supported endpoints, and the Canvas What-If comparison. Claude Desktop and the shareable MCP demo continue to use synthetic data.
+Milestone 3 adds a separate, local CLI path for an authorized Canvas test course. See the [Windows live proof](docs/live-canvas.md) for token entry, profile setup, supported endpoints, and the Canvas What-If comparison. The shareable MCP demo uses synthetic data. You can separately enable a [personal Claude Desktop course lookup](docs/browser-refresh.md#optional-claude-desktop-course-lookup) for browser-captured grades, weights, and due dates from explicitly selected courses.
 
 For an approved browser-based workflow, [CanvasMCP Local Refresh](docs/browser-refresh.md) can cache your own visible Grades page automatically when you visit a selected course in Edge or Chrome.
 

@@ -32,6 +32,7 @@ export function readGrades(origin, course, identityOnly = false) {
     if (!table) return {status: "loading"};
     const classic = table === legacy;
     const hasWhatIf = visible(document.querySelector("#student-grades-revert")) ||
+        !!table.querySelector(".grade.changed") ||
         [...table.querySelectorAll("input, button, a.revert_score_link")].some(element => {
             if (!visible(element)) return false;
             if (element.matches("a.revert_score_link, input:not([type=checkbox]):not([type=hidden])")) return true;
@@ -49,19 +50,6 @@ export function readGrades(origin, course, identityOnly = false) {
     const possible = new RegExp(divider + "(" + numberPattern + ")\\s*$", "i");
     const pair = new RegExp("^(" + numberPattern + ")" + divider + "(" + numberPattern + ")$", "i");
     const canonical = value => number.test(value) ? value.replace(/,/g, "").replace(/^\+/, "") : null;
-    // The overall total also covers grades displayed as letters or percentages
-    // in the rows and grading rules that a local snapshot cannot reproduce.
-    const totalGrade = document.querySelector("#student-grades-right-content .final_grade .grade");
-    const totalMatch = new RegExp("^(" + numberPattern + ")\\s*%$").exec(text(totalGrade));
-    const totalLetter = text(document.getElementById("final_letter_grade_text"));
-    const onlyGraded = document.getElementById("only_consider_graded_assignments");
-    const canvasTotal = totalMatch ? {
-        percent: canonical(totalMatch[1]),
-        letter: /^[A-Z][+-]?$/.test(totalLetter) ? totalLetter : null,
-        basis: visible(onlyGraded) && onlyGraded.type === "checkbox"
-            ? onlyGraded.checked ? "graded_only" : "all_assignments"
-            : "unspecified",
-    } : null;
     const ownTitle = cell => {
         if (!visible(cell)) return "";
         return Array.from(cell.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
@@ -78,6 +66,26 @@ export function readGrades(origin, course, identityOnly = false) {
         };
         return clean(walk(element), 160);
     };
+    // Canvas renders the overall total in both the sidebar and the grade table.
+    // Prefer a visible percentage and withhold it if the visible copies disagree.
+    const percentPattern = new RegExp("^(" + numberPattern + ")\\s*%$");
+    const totalGrades = [
+        ...document.querySelectorAll("#student-grades-right-content .final_grade .grade, div.student_assignment.final_grade .grade"),
+        ...table.querySelectorAll("tr.final_grade .grade"),
+    ];
+    const totals = new Set(totalGrades.map(element =>
+        canonical(percentPattern.exec(scoreText(element))?.[1] || ""),
+    ).filter(value => value !== null));
+    const letterPattern = /^[A-Z][+-]?$/;
+    const totalLetter = text(document.getElementById("final_letter_grade_text"));
+    const onlyGraded = document.getElementById("only_consider_graded_assignments");
+    const canvasTotal = totals.size === 1 ? {
+        percent: totals.values().next().value,
+        letter: letterPattern.test(totalLetter) ? totalLetter : null,
+        basis: visible(onlyGraded) && onlyGraded.type === "checkbox"
+            ? onlyGraded.checked ? "graded_only" : "all_assignments"
+            : "unspecified",
+    } : null;
     const dueDate = cell => {
         const time = cell?.querySelector("time[datetime]");
         const iso = visible(time) ? time.getAttribute("datetime") : null;
@@ -138,10 +146,12 @@ export function readGrades(origin, course, identityOnly = false) {
             possible.exec(classic ? scoreText(scoreContainer?.parentElement || scoreCell) : score)?.[1] || "",
         );
         const posted = split ? canonical(split[1]) : canonical(score);
+        const percentage = percentPattern.exec(score);
+        const displayedGrade = percentage ? canonical(percentage[1]) + "%" : letterPattern.test(score) ? score : null;
         const excused = /\bexcused\b/i.test(statusLabel) || /^(?:ex|excused)(?:\s*\/.*)?$/i.test(score);
         const excluded = excused || visible(row.querySelector(".toggle_final_grade_info")) ||
             /does not count toward (?:the )?final grade/i.test(statusLabel);
-        const state = excused ? "excused" : posted !== null ? "graded" :
+        const state = excused ? "excused" : posted !== null || displayedGrade !== null ? "graded" :
             /\bsubmitted\b/i.test(status) || text(row.querySelector(".submitted")) ? "submitted_ungraded" :
             /\bmissing\b/i.test(status) ? "unsubmitted" : "unknown";
         const otherTitleText = text(titleCell).split(/\n+/).map(value => value.trim()).filter(value => value && value !== title);
@@ -151,6 +161,7 @@ export function readGrades(origin, course, identityOnly = false) {
         output.set(assignment, {
             id: assignment, title, group: group || null, due_at: dueDate(dueCell),
             due_text: due || null, points_possible: points, posted_score: state === "graded" ? posted : null,
+            displayed_grade: state === "graded" ? displayedGrade : null,
             state, excluded,
         });
     }

@@ -58,6 +58,8 @@ enum Command {
         #[arg(long)]
         snapshot: Option<String>,
     },
+    /// List the names and IDs of courses saved in the local browser cache.
+    CachedCourses,
     /// Show assignments, planning dates, and deadline clusters.
     RemainingWork {
         course_id: String,
@@ -118,6 +120,15 @@ enum Command {
         #[arg(long)]
         course: Vec<String>,
     },
+    /// Share authorized browser-cached grades, group weights, and due dates over stdio.
+    ServePersonalMcp {
+        /// Explicitly allow this course in the host. Repeat to allow more than one.
+        #[arg(long, required = true)]
+        course: Vec<String>,
+        /// Add a full course name for a shared ID when the browser cache contains its short code.
+        #[arg(long = "course-name", value_name = "ID=NAME")]
+        course_names: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -159,6 +170,11 @@ async fn run(cli: Cli) -> Result<bool> {
             mcp::serve(cli.db, course.into_iter().collect::<BTreeSet<_>>()).await?;
             return Ok(true);
         }
+        Command::ServePersonalMcp { course, course_names } => {
+            let profile = cli.canvas_profile.context("serve-personal-mcp requires --canvas-profile")?;
+            mcp::serve_personal(cli.db, profile, course.into_iter().collect(), course_names).await?;
+            return Ok(true);
+        }
         Command::CanvasCourses { origin } => {
             ensure!(cli.canvas_profile.is_none(), "discover courses using --origin before creating a profile");
             tokio::task::spawn_blocking(move || canvas::discover(&origin, cli.json)).await??;
@@ -177,6 +193,25 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::CurrentGrade { course_id, snapshot } => {
             ensure!(cli.canvas_profile.is_some(), "current-grade requires a local --canvas-profile");
             Request::CurrentGrade { course_id, snapshot_id: snapshot }
+        }
+        Command::CachedCourses => {
+            let path = cli.canvas_profile.as_deref().context("cached-courses requires --canvas-profile")?;
+            let profile = canvas::LiveProfile::read(path)?;
+            let scope = profile.scope();
+            let db = storage::read_only(&cli.db)?;
+            let tx = db.unchecked_transaction()?;
+            storage::ensure_browser_scope(&tx, &scope)?;
+            let courses: Vec<_> = storage::list_browser_courses(&tx, &scope)?.into_iter()
+                .filter(|course| profile.all_visited_courses || profile.courses.contains(&course.course_id))
+                .collect();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&courses)?);
+            } else {
+                for course in courses {
+                    println!("{}  {}", course.course_id, course.course_name);
+                }
+            }
+            return Ok(true);
         }
         Command::Diffs { course_id, from_snapshot, to_snapshot, time_zone, scenario } => Request::Diff(DiffArgs {
             course_id, from_snapshot_id: from_snapshot, to_snapshot_id: to_snapshot, time_zone,
@@ -201,7 +236,14 @@ async fn run(cli: Cli) -> Result<bool> {
     };
     let answer = if let Some(path) = &cli.canvas_profile {
         let profile = canvas::LiveProfile::read(path)?;
-        operations::dispatch_scoped(&cli.db, &profile.scope(), Some(&profile.courses), request)?
+        let scope = profile.scope();
+        let allowed = if profile.all_visited_courses {
+            storage::ensure_browser_scope(&storage::read_only(&cli.db)?, &scope)?;
+            None
+        } else {
+            Some(&profile.courses)
+        };
+        operations::dispatch_scoped(&cli.db, &scope, allowed, request)?
     } else {
         operations::dispatch(&cli.db, None, request)?
     };

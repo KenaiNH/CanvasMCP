@@ -149,11 +149,12 @@ fn assignment_changes(
         }
         let previous = &old.assignment;
         let score_changed = previous.submission.posted_score != assignment.submission.posted_score;
+        let displayed_grade_changed = previous.submission.displayed_grade != assignment.submission.displayed_grade;
         let state_changed = previous.submission.state != assignment.submission.state;
         let inputs_changed = previous.counts_toward_grade != assignment.counts_toward_grade
             || previous.points_possible != assignment.points_possible
             || previous.group_id != assignment.group_id;
-        if !score_changed && !state_changed && !inputs_changed {
+        if !score_changed && !displayed_grade_changed && !state_changed && !inputs_changed {
             continue;
         }
         let before = assignment_source(prior, old);
@@ -172,6 +173,14 @@ fn assignment_changes(
                 "submission state changed"
             };
             summary.push_str(&format!("\n- {} {label}.", assignment.title));
+        }
+        if displayed_grade_changed {
+            changes.push(json!({
+                "kind": "displayed_grade_observation_changed", "assignment_id": assignment.id, "title": assignment.title,
+                "before": previous.submission.displayed_grade, "after": assignment.submission.displayed_grade,
+                "source_ids": source_ids,
+            }));
+            summary.push_str(&format!("\n- {} displayed grade observation changed.", assignment.title));
         }
         if inputs_changed {
             changes.push(json!({

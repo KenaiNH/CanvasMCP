@@ -126,6 +126,8 @@ pub enum Availability {
 pub struct Submission {
     pub state: SubmissionState,
     pub posted_score: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displayed_grade: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

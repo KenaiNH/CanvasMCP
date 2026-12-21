@@ -36,6 +36,8 @@ struct ProfileFile {
     origin: String,
     student_id: u64,
     courses: Vec<CourseSelection>,
+    #[serde(default)]
+    all_visited_courses: bool,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +55,7 @@ pub struct LiveProfile {
     student_id: String,
     selections: Vec<CourseSelection>,
     pub courses: BTreeSet<String>,
+    pub all_visited_courses: bool,
 }
 
 impl LiveProfile {
@@ -60,7 +63,7 @@ impl LiveProfile {
         // Do not expose parser messages, which may contain text pasted into this file.
         let bytes = fs::read(path).context("could not open the local Canvas profile")?;
         let input: ProfileFile = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-            .map_err(|_| anyhow::anyhow!("Invalid Canvas profile. Use only origin, student_id, and courses with the documented confirmation fields."))?;
+            .map_err(|_| anyhow::anyhow!("Invalid Canvas profile. Use the documented fields for the local profile."))?;
         let origin = Origin::parse(&input.origin)?.canonical();
         ensure!(
             input.student_id > 0 && (1..=MAX_COURSES).contains(&input.courses.len()),
@@ -81,6 +84,7 @@ impl LiveProfile {
             student_id: input.student_id.to_string(),
             selections: input.courses,
             courses,
+            all_visited_courses: input.all_visited_courses,
         })
     }
 
@@ -825,6 +829,7 @@ fn normalize_submission(submission: Option<SubmissionWire>, external: bool) -> S
     Submission {
         state,
         posted_score,
+        displayed_grade: None,
     }
 }
 
