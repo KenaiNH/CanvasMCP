@@ -52,6 +52,12 @@ enum Command {
     SyncFixture {
         fixture: PathBuf,
     },
+    /// Show the overall grade displayed by Canvas at the time of a browser capture.
+    CurrentGrade {
+        course_id: String,
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
     /// Show assignments, planning dates, and deadline clusters.
     RemainingWork {
         course_id: String,
@@ -168,6 +174,10 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::RemainingWork { course_id, snapshot, time_zone } => Request::Work(WorkArgs {
             course_id, snapshot_id: snapshot, time_zone,
         }),
+        Command::CurrentGrade { course_id, snapshot } => {
+            ensure!(cli.canvas_profile.is_some(), "current-grade requires a local --canvas-profile");
+            Request::CurrentGrade { course_id, snapshot_id: snapshot }
+        }
         Command::Diffs { course_id, from_snapshot, to_snapshot, time_zone, scenario } => Request::Diff(DiffArgs {
             course_id, from_snapshot_id: from_snapshot, to_snapshot_id: to_snapshot, time_zone,
             scenario: scenario.as_deref().map(read_json).transpose()?,

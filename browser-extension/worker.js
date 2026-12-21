@@ -29,7 +29,9 @@ async function readPage(tabId, origin, course, identityOnly) {
             target: {tabId}, world: "MAIN", func: readGrades, args: [origin, course, identityOnly],
         });
         const result = entry?.result;
-        if (result?.status !== "loading") return result || {status: "unrecognized_grades_layout"};
+        const waitingForTotal = !identityOnly && result?.status === "ready" &&
+            !result.page.canvas_total && attempt < 3;
+        if (result?.status !== "loading" && !waitingForTotal) return result || {status: "unrecognized_grades_layout"};
         await new Promise(resolve => setTimeout(resolve, 300));
     }
     return {status: "unrecognized_grades_layout"};

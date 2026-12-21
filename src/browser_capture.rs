@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     canvas,
     model::{
-        Assignment, Availability, CanvasTotal, Coverage, Fixture, FixtureCourse, GradeModel, GradingPolicy,
-        Group, SourceCoverage, Submission, SubmissionState,
+        Assignment, Availability, CanvasTotal, Coverage, Fixture, FixtureCourse, GradeModel,
+        GradingPolicy, Group, SourceCoverage, Submission, SubmissionState,
     },
     storage,
 };
@@ -316,10 +316,16 @@ fn normalize(
         .map(|rule| rule.letter_cutoffs.clone())
         .unwrap_or_default();
     if let Some(total) = &page.canvas_total {
-        ensure!((Decimal::ZERO..=Decimal::from(10_000)).contains(&total.percent)
-            && total.letter.as_deref().is_none_or(|letter| {
-                matches!(letter.as_bytes(), [b'A'..=b'Z'] | [b'A'..=b'Z', b'+' | b'-'])
-            }), "invalid displayed Canvas total");
+        ensure!(
+            (Decimal::ZERO..=Decimal::from(10_000)).contains(&total.percent)
+                && total.letter.as_deref().is_none_or(|letter| {
+                    matches!(
+                        letter.as_bytes(),
+                        [b'A'..=b'Z'] | [b'A'..=b'Z', b'+' | b'-']
+                    )
+                }),
+            "invalid displayed Canvas total"
+        );
     }
     ensure!(
         cutoffs.iter().all(|(letter, cutoff)| {
@@ -453,7 +459,8 @@ mod tests {
     fn page() -> GradePage {
         serde_json::from_value(json!({
             "identity":{"origin":"https://canvas.example","course":"10","student":"42"},
-            "title":"Example course","model":"total_points","limited":false,"items":[
+            "title":"Example course","model":"total_points","limited":false,
+            "canvas_total":{"percent":"87.65","letter":null,"basis":"graded_only"},"items":[
                 {"id":"25","title":"Paper","points_possible":"10","posted_score":"0","due_text":"Jan 12 by 11:59pm",
                  "state":"graded","excluded":false},
                 {"id":"26","title":"Final","points_possible":"90","state":"unknown","excluded":false}
@@ -479,6 +486,12 @@ mod tests {
             .unwrap();
         assert!(!course.coverage.assignments_complete);
         assert!(!course.coverage.grading_complete);
+        let total = course.coverage.canvas_total.as_ref().unwrap();
+        assert_eq!(total.percent, Decimal::new(8765, 2));
+        assert!(matches!(
+            total.basis,
+            crate::model::CanvasTotalBasis::GradedOnly
+        ));
         let graded = &course.assignments[0].assignment;
         assert_eq!(graded.submission.posted_score, Some(Decimal::ZERO));
         assert!(graded.effective_due_at.is_none());

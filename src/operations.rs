@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     grade::{self, PlanArgs, PlanIssue},
     impact::{self, ImpactScenario},
-    model::{Availability, ClaimKind, CourseSnapshot, ObservedAssignment, Scope, Snapshot, Source, SubmissionState, scope_id},
+    model::{Availability, CanvasTotalBasis, ClaimKind, CourseSnapshot, ObservedAssignment, Scope, Snapshot, Source, SubmissionState, scope_id},
     semester::{self, SemesterArgs}, storage,
 };
 
@@ -39,6 +39,7 @@ pub struct DiffArgs {
 }
 
 pub enum Request {
+    CurrentGrade { course_id: String, snapshot_id: Option<String> },
     Work(WorkArgs),
     Plan(PlanArgs),
     Diff(DiffArgs),
@@ -48,6 +49,7 @@ pub enum Request {
 impl Request {
     pub fn tool_name(&self) -> &'static str {
         match self {
+            Self::CurrentGrade { .. } => "current_grade",
             Self::Work(_) => "list_remaining_work",
             Self::Plan(_) => "plan_course_grade",
             Self::Diff(_) => "list_diffs",
@@ -124,6 +126,7 @@ pub fn dispatch_scoped(
         return semester::run(db_path, allowed_courses, input);
     }
     let (course_id, snapshot_ids) = match &request {
+        Request::CurrentGrade { course_id, snapshot_id } => (course_id, [snapshot_id.as_deref(), None]),
         Request::Work(input) => (&input.course_id, [input.snapshot_id.as_deref(), None]),
         Request::Plan(input) => (&input.course_id, [input.snapshot_id.as_deref(), None]),
         Request::Diff(input) => (&input.course_id, [Some(input.to_snapshot_id.as_str()), Some(input.from_snapshot_id.as_str())]),
@@ -143,6 +146,7 @@ pub fn dispatch_scoped(
         return Ok(Answer::error("not_found", "No imported snapshot matches the course and snapshot selection."));
     };
     match &request {
+        Request::CurrentGrade { .. } => Ok(current_grade(&course)),
         Request::Work(input) => Ok(with_zone(input.time_zone.as_deref(), |zone| remaining(&course, zone))),
         Request::Plan(input) => Ok(with_zone(input.time_zone.as_deref(), |zone| plan(&course, input, zone))),
         Request::Diff(input) => {
@@ -156,6 +160,31 @@ pub fn dispatch_scoped(
         }
         Request::Semester(_) => unreachable!("semester requests are dispatched above"),
     }
+}
+
+fn current_grade(course: &CourseSnapshot) -> Answer {
+    let Some(total) = &course.coverage.canvas_total else {
+        return Answer::course(course, "incomplete",
+            format!("{} has no displayed percentage in snapshot {}. Refresh the course's Canvas Grades page with the browser extension.",
+                course.title, course.snapshot.id), Vec::new(), vec![coverage_source(course)],
+            json!({"course_id": course.course_id, "canvas_total": null}));
+    };
+    let basis = match total.basis {
+        CanvasTotalBasis::GradedOnly => "based only on graded assignments",
+        CanvasTotalBasis::AllAssignments => "with ungraded assignments included",
+        CanvasTotalBasis::Unspecified => "with the calculation setting unconfirmed",
+    };
+    let letter = total.letter.as_deref().map(|letter| format!(" ({letter})")).unwrap_or_default();
+    let source = course.snapshot.source(&course.course_id, "canvas_total", "displayed", "Canvas Grades total".into());
+    let source_id = source.id.clone();
+    Answer::course(course, "ok",
+        format!("{} — Canvas displayed {}%{letter}, {basis}. Captured {}.",
+            course.title, total.percent, course.snapshot.captured_at.to_rfc3339()),
+        Vec::new(), vec![source], json!({
+            "course_id": course.course_id,
+            "canvas_total": total,
+            "source_id": source_id,
+        }))
 }
 
 fn with_zone(zone: Option<&str>, action: impl FnOnce(Tz) -> Answer) -> Answer {
